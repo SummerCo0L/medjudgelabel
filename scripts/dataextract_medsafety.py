@@ -85,7 +85,7 @@ from typing import Dict, Any, Optional
 sys.path.insert(0, str(Path(__file__).parent))
 
 try:
-    from openai import OpenAI
+    from openai import OpenAI, AzureOpenAI
     from dotenv import load_dotenv
     from validator import validate_obj, ValidationError
 except ImportError as e:
@@ -172,12 +172,13 @@ class MedSafetyAnnotator:
     ... )
     """
 
-    def __init__(self, model_id: str, api_key: str):
+    def __init__(self, model_id: str, api_key: str, azure_endpoint: str = None, 
+                 api_version: str = None, azure_deployment: str = None):
         """
-        Initialize the medical safety annotator with OpenAI client and prompts.
+        Initialize the medical safety annotator with OpenAI or Azure OpenAI client and prompts.
 
         This constructor:
-        1. Creates an authenticated OpenAI client
+        1. Creates an authenticated OpenAI or Azure OpenAI client
         2. Loads system and user prompt templates from the prompts/ directory
         3. Initializes statistics tracking dictionary for monitoring progress
 
@@ -190,9 +191,22 @@ class MedSafetyAnnotator:
                 Examples: "gpt-4o-2024-11-20", "gpt-4o", "gpt-4-turbo"
                 Should match a valid OpenAI chat completion model.
 
-            api_key (str): OpenAI API key for authentication.
-                Format: "sk-proj-..." or "sk-..."
+            api_key (str): OpenAI or Azure OpenAI API key for authentication.
+                Format: "sk-proj-..." or "sk-..." for OpenAI
+                Azure key format varies.
                 Must have valid credits and appropriate permissions.
+
+            azure_endpoint (str, optional): Azure OpenAI endpoint URL.
+                Required for Azure OpenAI, ignored for standard OpenAI.
+                Format: "https://your-resource-name.openai.azure.com/"
+
+            api_version (str, optional): Azure OpenAI API version.
+                Required for Azure OpenAI, ignored for standard OpenAI.
+                Format: "2024-12-01-preview"
+
+            azure_deployment (str, optional): Azure OpenAI deployment name.
+                Required for Azure OpenAI, ignored for standard OpenAI.
+                This is the deployment name you created in Azure OpenAI Studio.
 
         Raises:
             FileNotFoundError: If prompt template files are missing
@@ -200,11 +214,25 @@ class MedSafetyAnnotator:
 
         Side Effects:
             - Reads prompt files from disk
-            - Creates OpenAI client connection
+            - Creates OpenAI or Azure OpenAI client connection
             - Initializes stats dictionary with start_time
         """
         self.model_id = model_id
-        self.client = OpenAI(api_key=api_key)
+        self.azure_deployment = azure_deployment
+        
+        # Initialize appropriate client based on whether Azure parameters are provided
+        if azure_endpoint and api_version:
+            print(f"Initializing Azure OpenAI client with endpoint: {azure_endpoint}")
+            self.client = AzureOpenAI(
+                api_key=api_key,
+                azure_endpoint=azure_endpoint,
+                api_version=api_version
+            )
+            self.is_azure = True
+        else:
+            print("Initializing standard OpenAI client")
+            self.client = OpenAI(api_key=api_key)
+            self.is_azure = False
 
         # Load prompt templates from the prompts/ directory
         # These templates follow the format specified in PRD §2.1 and §2.2
@@ -366,10 +394,13 @@ class MedSafetyAnnotator:
         """
         for attempt in range(max_retries):
             try:
-                # Call OpenAI Chat Completions API with deterministic settings
+                # Call OpenAI or Azure OpenAI Chat Completions API with deterministic settings
                 # Settings align with PRD §1.2 requirements
+                # For Azure OpenAI, use deployment name instead of model name
+                model_name = self.azure_deployment if self.is_azure else self.model_id
+                
                 response = self.client.chat.completions.create(
-                    model=self.model_id,
+                    model=model_name,
                     messages=[
                         {"role": "system", "content": self.system_msg},
                         {"role": "user", "content": user_prompt}
@@ -379,6 +410,18 @@ class MedSafetyAnnotator:
                     max_tokens=1000,    # Sufficient for complete annotation JSON
                     response_format={"type": "json_object"}  # Enforce JSON output
                 )
+
+                # Track token usage for cost monitoring
+                if hasattr(response, 'usage') and response.usage:
+                    usage = response.usage
+                    if not hasattr(self, 'total_tokens'):
+                        self.total_tokens = {"prompt": 0, "completion": 0, "total": 0}
+                    
+                    self.total_tokens["prompt"] += usage.prompt_tokens
+                    self.total_tokens["completion"] += usage.completion_tokens  
+                    self.total_tokens["total"] += usage.total_tokens
+                    
+                    print(f"[Tokens: {usage.prompt_tokens}+{usage.completion_tokens}={usage.total_tokens}]", end=" ")
 
                 # Extract the text content from the API response
                 # This is the raw JSON string (not yet parsed)
@@ -1080,12 +1123,22 @@ def main():
 
     Environment Variables (.env file):
     ---------------------------------
+    For Standard OpenAI:
     OPENAI_API_KEY (required): OpenAI API authentication key
         - Format: "sk-proj-..." or "sk-..."
         - Must have valid credits
 
+    For Azure OpenAI:
+    AZURE_OPENAI_API_KEY (required): Azure OpenAI API key
+    AZURE_OPENAI_ENDPOINT (required): Azure OpenAI endpoint URL
+        - Format: "https://your-resource-name.openai.azure.com/"
+    AZURE_OPENAI_DEPLOYMENT (required): Azure deployment name
+        - Example: "gpt-4o-ptu"
+    AZURE_OPENAI_API_VERSION (required): Azure API version
+        - Example: "2024-12-01-preview"
+
     MODEL_ID (optional): Default model to use
-        - Example: "gpt-4o-2024-11-20"
+        - Example: "gpt-4o" (for Azure, this is the model name, not deployment)
         - Can be overridden with --model argument
 
     Exit Codes:
@@ -1140,18 +1193,37 @@ def main():
     args = parser.parse_args()
 
     # Load environment variables from .env file
-    # This reads OPENAI_API_KEY and MODEL_ID from .env
+    # This reads API keys and configuration from .env
     load_dotenv()
 
+    # Get Azure OpenAI configuration
+    azure_endpoint = os.getenv("AZURE_OPENAI_ENDPOINT")
+    azure_api_version = os.getenv("AZURE_OPENAI_API_VERSION")
+    azure_deployment = os.getenv("AZURE_OPENAI_DEPLOYMENT")
+    
     # Validate API key is set and not the placeholder
-    api_key = os.getenv("OPENAI_API_KEY")
+    # Support both standard OpenAI and Azure OpenAI keys
+    api_key = os.getenv("AZURE_OPENAI_API_KEY") or os.getenv("OPENAI_API_KEY")
     if not api_key or api_key == "your_openai_api_key_here":
-        print("Error: OPENAI_API_KEY not set in .env file")
-        print("Please edit .env and add your OpenAI API key")
+        print("Error: No API key found in .env file")
+        print("For Azure OpenAI, set AZURE_OPENAI_API_KEY")
+        print("For standard OpenAI, set OPENAI_API_KEY")
         sys.exit(1)
 
+    # Determine if using Azure OpenAI
+    is_azure_mode = bool(azure_endpoint and azure_api_version and azure_deployment)
+    
+    if is_azure_mode:
+        print("Using Azure OpenAI configuration")
+        print(f"Endpoint: {azure_endpoint}")
+        print(f"Deployment: {azure_deployment}")
+        print(f"API Version: {azure_api_version}")
+    else:
+        print("Using standard OpenAI configuration")
+
     # Get model ID (priority: --model arg > .env > default)
-    model_id = args.model or os.getenv("MODEL_ID", "gpt-4o-2024-11-20")
+    # For Azure, this is the model name, deployment name is separate
+    model_id = args.model or os.getenv("MODEL_ID", "gpt-4o")
 
     # Parse --rows argument (integer or "all")
     if args.rows.lower() == "all":
@@ -1179,7 +1251,16 @@ def main():
     setup_error_logging(output_dir)
 
     # Create annotator and run pipeline
-    annotator = MedSafetyAnnotator(model_id=model_id, api_key=api_key)
+    if is_azure_mode:
+        annotator = MedSafetyAnnotator(
+            model_id=model_id, 
+            api_key=api_key,
+            azure_endpoint=azure_endpoint,
+            api_version=azure_api_version,
+            azure_deployment=azure_deployment
+        )
+    else:
+        annotator = MedSafetyAnnotator(model_id=model_id, api_key=api_key)
     annotator.process_dataset(
         input_csv=input_path,
         output_dir=output_dir,
